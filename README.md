@@ -22,27 +22,55 @@ GPU：可选 bicubic 上采样 + RCAS 边缘锐化
 （键鼠输入照常落到下面的游戏窗口）
 ```
 
-实测（RTX 4070 跑插帧，RX 9070 XT 跑游戏，1080p）：
+实测（RTX 4070 跑插帧，RX 9070 XT 跑游戏 + 呈现）：
 
-| 配置 | 输入 | 输出 |
-|---|---|---|
-| 光流 960 宽，3 倍插帧 | 13.3 fps | 38–43 fps |
-| 光流 476 宽，5 倍插帧 | 13 fps | 55–60 fps（画面偏软） |
-| 光流 960 宽，3 倍 + 超分 | 8 fps | 20–25 fps |
+| 配置 | 输入 | 输出 | 备注 |
+|---|---|---|---|
+| 1440p + 超分 + 3x（OpenGL 呈现） | 13–15 fps | **41–46 fps** | 当前最优 |
+| 1440p + 超分 + 3x（SDL2 呈现） | 10 fps | 28–31 fps | 呈现层拖后腿 |
+| 1080p + 超分 + 3x（OpenGL 呈现） | — | 约 60 fps（上限封顶） | 1440p 的降级选项 |
+| 1080p 无超分 + 3x（旧 pygame 呈现） | 13.3 fps | 38–43 fps | 早期版本 |
+
+**呈现方式决定上限**：同一套插帧计算，只把呈现从 SDL2 纹理换成 OpenGL `glTexSubImage2D`，1440p 输出就从 28 fps 涨到 41–46 fps。
 
 ---
 
-## 我自己写的部分（794 行，MIT）
+## 命令行
+
+```bash
+# 推荐：1440p，3 倍插帧，GPU 超分，OpenGL 呈现
+python shell/frame_shell_fast.py --overlay --gl --fp16 \
+    --mult 3 --cap 60 --flow-scale 0.5 --sr --rcas 0.6 \
+    --out-w 2560 --out-h 1440
+
+# 加 --stats 打印每阶段耗时
+python shell/frame_shell_fast.py --overlay --gl --fp16 --stats \
+    --mult 3 --sr --out-w 2560 --out-h 1440
+```
+
+| 参数 | 作用 |
+|---|---|
+| `--gl` | OpenGL 呈现（最快，推荐） |
+| `--sdl2` | SDL2 纹理呈现（兼容性兜底，慢约 30%） |
+| `--fp16` | 半精度推理，RIFE 快约 40% |
+| `--mult N` | 目标插帧倍率（实际会按 `--cap` 自适应） |
+| `--sr --rcas 0.6` | bicubic 上采样 + RCAS 锐化 |
+| `--flow-scale 0.5` | 光流分辨率比例（上限 960 宽） |
+| `--stats` | 每 2 秒打印 prep/rife/srpack/d2h/present 耗时 |
+
+---
+
+## 我自己写的部分（697 行，MIT）
 
 | 文件 | 行数 | 内容 |
 |---|---|---|
-| `shell/frame_shell_fast.py` | 258 | 主程序：WGC 抓帧、光流降采样、RIFE 推理调度、批量回传、GPU 超分、覆盖层呈现、自适应倍率 |
+| `shell/frame_shell_fast.py` | 433 | 主程序：WGC 抓帧、光流降采样、RIFE 推理调度、批量回传、GPU 超分、覆盖层呈现、自适应倍率 |
 | `shell/monitor_util.py` | 37 | 主显示器定位（多显示器/虚拟显示器环境下窗口开错屏的修复） |
-| `bench/bench_shell.py` | 102 | 分阶段计时工具，用来定位每个环节的真实成本 |
-| `scripts/start_with_shell.ps1` | 47 | 五步编排：设分辨率 → 起游戏 → 等窗口 → CPU 调优 → 挂壳 |
-| `scripts/play_seriess.bat` | 72 | 游戏启动参数模板（28 项环境变量，含注释） |
+| `bench/bench_shell.py` | 104 | 分阶段计时工具，用来定位每个环节的真实成本 |
+| `scripts/start_with_shell.ps1` | 65 | 五步编排：设分辨率 → 起游戏 → 等窗口 → CPU 调优 → 挂壳 |
+| `scripts/play_template.bat` | 66 | 游戏启动参数模板（28 项环境变量，含注释） |
 | `scripts/apply_tuning.ps1` | 40 | P-core 绑核 + 进程优先级 + 关闭电源节流 |
-| `scripts/setres.ps1` | 9 | 改目标程序配置文件里的分辨率 |
+| `scripts/setres.ps1` | 18 | 改目标程序配置文件里的分辨率 |
 
 技术点里**属于我**的关键实现：
 
@@ -52,7 +80,12 @@ GPU：可选 bicubic 上采样 + RCAS 边缘锐化
 - **主显示器强制定位**：`MonitorFromPoint` + `SetWindowPos`，否则窗口会开到虚拟显示器上
 - **张量 `contiguous()` + `inference_mode`**：修正 RIFE 单次 19.6 ms → 37 ms 的性能损失
 - **批量回传 + pinned 内存**：三帧一次 D2H，而不是逐帧同步
-- **`pygame.image.frombuffer`** 代替 `make_surface + smoothscale`
+- **OpenGL 呈现路径**：`glTexSubImage2D` 直接上传，1440p 单帧 3.8 ms；SDL2 的 Surface→Texture 路径要 12–20 ms（它在做逐像素 RGB24→RGBA8888 转换）
+- **半精度推理**：模型和输入都转 fp16，RIFE 从约 32 ms 降到 18–25 ms
+- **纹理上下翻转**：GL 纹理原点在左下，着色器里 `uv.y = 0.5 - pos.y*0.5`
+- **采样器必须显式绑定**：`tex.use(0)`，否则整屏黑
+- **裁掉标题栏**：WGC 抓的是整窗（含标题栏和边框），用 `ClientToScreen` 与 `GetWindowRect` 的差值裁到客户区
+- **DPI 虚拟化**：进程未声明 DPI 感知时，`GetWindowRect` 返回缩放后的坐标（2560×1440 会读成 1707×960），别被这个数字骗了
 
 ---
 

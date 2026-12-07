@@ -107,3 +107,59 @@
 | 960×540 | `[16,8,4,2,1]` | 6.6 |
 
 `scale_list` 少于 5 项会 `IndexError`（该实现要求完整的金字塔）。
+
+---
+
+# 第二轮：从 20 fps 到 41–46 fps（1440p + 超分）
+
+第一轮结在「1440p + 超分只有 20 fps」。用 `--stats` 分阶段计时后，瓶颈完全暴露：
+
+```
+prep 7.1 | rife 28.4 | srpack 0.8 | d2h 19.9 | present 97.9   (ms / 每个输入帧)
+```
+
+呈现层独占 60%。逐项优化：
+
+| 改动 | present | 输出 |
+|---|---|---|
+| 基线（pygame blit 1080p） | — | 20 fps |
+| 每帧新建 Surface + `tobytes()` | 97.9 ms | 20 fps |
+| 持久缓冲 + 复用 Surface | 57 ms | 29.9 fps |
+| SDL2 纹理（可跑通但不稳定） | 45–60 ms | 28–31 fps |
+| **OpenGL `glTexSubImage2D`** | **12 ms/帧** | **41–46 fps** |
+
+## 为什么 OpenGL 快这么多
+
+| 上传路径 | 1440p 单帧耗时 | 有效带宽 |
+|---|---|---|
+| SDL2 `Texture.update(Surface)` | 12–20 ms | 0.6–0.9 GB/s |
+| `glTexSubImage2D`（RGB8） | **3.8 ms** | **2.9 GB/s** |
+
+SDL2 的 Surface→Texture 路径逐像素做 RGB24→RGBA8888 转换；OpenGL 直接按 RGB8 上传，零转换。
+
+## 其它两项固定收益
+
+- **fp16 推理**：RIFE 28–32 ms → 18–25 ms
+- **裁标题栏**：WGC 抓整窗时按 `ClientToScreen` 偏移裁到客户区（每帧一次 13 MB 拷贝，约 2–3 ms，换来画面无边框）
+
+## 最终配置与结果
+
+```
+--overlay --gl --fp16 --mult 3 --cap 60 --flow-scale 0.5
+--sr --rcas 0.6 --out-w 2560 --out-h 1440
+```
+
+```
+输入 13.7–15.4 fps -> 输出 41.0–46.2 fps
+prep 4.4 | rife 18.3 | srpack 0.5 | d2h 13.7 | present 37.4   (ms, 3 帧合计)
+```
+
+## 走不通的岔路（记录备查）
+
+| 尝试 | 结果 |
+|---|---|
+| mult 5 提高倍率 | 每帧 present 涨到 42 ms，输出反而降到 15 fps |
+| 4K 输出 | 上传量 ×4，掉到 14–20 fps，且源只有 1900–2858 宽，拉 4K 不增细节 |
+| CUDA↔OpenGL 互操作 | 不可行：GL 上下文在 AMD 卡、CUDA 在 4070，跨厂商无法共享资源 |
+| `Texture.update(bytes)` 直传 | pygame 2.6 只接受 Surface，无法绕过 |
+| depth=24 纹理 | 报 `no standard masks exist for given bitdepth with alpha` |
