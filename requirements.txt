@@ -1,0 +1,5 @@
+torch>=2.0
+windows-capture>=1.4
+pygame>=2.5
+opencv-python>=4.8
+numpy>=1.24
